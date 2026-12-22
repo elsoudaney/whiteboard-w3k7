@@ -38,6 +38,7 @@
 
   /* ---------- stage ---------- */
   #stage{position:relative;flex:1;overflow:hidden;background:#fff;touch-action:none;}
+  #stage.moving{cursor:grabbing;}
   #base,#live{position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none;touch-action:none;}
 
   /* ---------- top bar ---------- */
@@ -237,6 +238,9 @@ var S = {
 var dpr = 1;
 var drawing = null;
 var gesture = null;
+var longPress = null;
+var panPointer = null;
+var panLast = null;
 var pointers = new Map();
 var renderQueued = false;
 var saveTimer = null;
@@ -507,6 +511,32 @@ function eraseStrokeAt(p){
   if (drawing.removed.length) renderAll();
 }
 
+/* ---------------- long press = move the board ---------------- */
+var LONG_PRESS_MS = 520, LONG_PRESS_SLOP = 7;
+
+function startLongPress(e){
+  if (e.pointerType === 'mouse') return;
+  cancelLongPress();
+  longPress = { id:e.pointerId, x:e.clientX, y:e.clientY, timer:0 };
+  longPress.timer = setTimeout(function(){ fireLongPress(e.pointerId); }, LONG_PRESS_MS);
+}
+function cancelLongPress(){
+  if (longPress){ clearTimeout(longPress.timer); longPress = null; }
+}
+function fireLongPress(id){
+  if (!longPress || longPress.id !== id || !pointers.has(id)){ cancelLongPress(); return; }
+  longPress = null;
+  // a hold never draws: drop the stroke that had only just started
+  if (drawing && drawing.pointerId === id) cancelDraw();
+  gesture = null;
+  var rec = pointers.get(id);
+  panPointer = id;
+  panLast = { x: rec ? rec.x : 0, y: rec ? rec.y : 0 };
+  stage.classList.add('moving');
+  if (navigator.vibrate){ try { navigator.vibrate(12); } catch(_){} }
+  toast('Move mode');
+}
+
 /* ---------------- gestures ---------------- */
 function startGesture(){
   var ts = touchList();
@@ -571,12 +601,14 @@ stage.addEventListener('pointerdown', function(e){
     e.preventDefault();
     gesture = null;                 // a resting palm must not pan while the pen draws
     if (!drawing) startDraw(e);
+    startLongPress(e);
     return;
   }
   if (e.pointerType === 'touch'){
     if (drawing && drawing.pointerType === 'pen') return;   // palm touches during pen work are ignored
     var ts = touchList();
     if (ts.length >= 2){
+      cancelLongPress();
       if (drawing) cancelDraw();
       startGesture();
       return;
@@ -585,6 +617,7 @@ stage.addEventListener('pointerdown', function(e){
       try { stage.setPointerCapture(e.pointerId); } catch(_){}
       e.preventDefault();
       if (!drawing) startDraw(e);
+      startLongPress(e);
     } else {
       startGesture();
     }
@@ -599,6 +632,18 @@ stage.addEventListener('pointerdown', function(e){
 stage.addEventListener('pointermove', function(e){
   var rec = pointers.get(e.pointerId);
   if (rec){ rec.x = e.clientX; rec.y = e.clientY; }
+  if (longPress && longPress.id === e.pointerId){
+    if (Math.hypot(e.clientX - longPress.x, e.clientY - longPress.y) > LONG_PRESS_SLOP) cancelLongPress();
+  }
+  if (panPointer === e.pointerId){
+    var pv = curPage().view;
+    pv.x += e.clientX - panLast.x;
+    pv.y += e.clientY - panLast.y;
+    panLast.x = e.clientX; panLast.y = e.clientY;
+    requestRender();
+    e.preventDefault();
+    return;
+  }
   if (gesture){ handleGesture(); return; }
   if (drawing && drawing.pointerId === e.pointerId){
     if (drawing.pointerType !== e.pointerType) return;
@@ -615,6 +660,13 @@ stage.addEventListener('pointermove', function(e){
 
 function endPointer(e){
   pointers.delete(e.pointerId);
+  if (longPress && longPress.id === e.pointerId) cancelLongPress();
+  if (panPointer === e.pointerId){
+    panPointer = null; panLast = null;
+    stage.classList.remove('moving');
+    saveNow();
+    return;
+  }
   if (gesture){
     if (touchList().length === 0) gesture = null;
     else startGesture();
@@ -879,7 +931,7 @@ function renderSettingsPanel(){
   s1.appendChild(seg);
   var hint = document.createElement('p');
   hint.className = 'hint';
-  hint.textContent = 'Auto: once the tablet reports a stylus, only the pen draws and one finger pans, two fingers zoom. Finger draws is for tablets that report no stylus.';
+  hint.textContent = 'Auto: once the tablet reports a stylus, only the pen draws and one finger pans, two fingers zoom. Hold still anywhere to move the board. Finger draws is for tablets that report no stylus.';
   s1.appendChild(hint);
   body.appendChild(s1);
 
