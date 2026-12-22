@@ -39,7 +39,7 @@
   /* ---------- stage ---------- */
   #stage{position:relative;flex:1;overflow:hidden;background:#fff;touch-action:none;}
   #stage.moving{cursor:grabbing;}
-  #base,#live{position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none;touch-action:none;}
+  #base,#live,#ui{position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none;touch-action:none;}
 
   /* ---------- top bar ---------- */
   #topbar{position:absolute;left:0;right:0;top:10px;margin:0 auto;width:max-content;
@@ -58,6 +58,7 @@
   .size.on{background:#fff;border-color:var(--navy);}
   .size i{display:block;border-radius:50%;background:var(--ink);}
   .vsep{width:1px;height:24px;background:var(--line);}
+  #topbar .donebtn{width:auto;padding:9px 20px;font-weight:600;}
   .shapes{display:flex;align-items:center;gap:3px;}
   .shp{width:34px;height:34px;border-radius:9px;border:1px solid transparent;background:transparent;
     color:var(--ink);display:flex;align-items:center;justify-content:center;cursor:pointer;padding:0;}
@@ -170,6 +171,10 @@
       <svg viewBox="0 0 24 24"><rect x="3" y="3" width="11" height="11" rx="1.5"/><circle cx="15.5" cy="15.5" r="5.5"/></svg>
       <span>Shapes</span>
     </button>
+    <button class="rbtn" id="tSelect" title="Select (V)">
+      <svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2" stroke-dasharray="3 3"/><circle cx="4" cy="4" r="1.4"/><circle cx="20" cy="4" r="1.4"/><circle cx="20" cy="20" r="1.4"/><circle cx="4" cy="20" r="1.4"/></svg>
+      <span>Select</span>
+    </button>
     <div class="sep"></div>
     <button class="rbtn" id="bUndo" title="Undo (Ctrl+Z)">
       <svg viewBox="0 0 24 24"><path d="M8 7L4 11l4 4"/><path d="M4 11h9a6 6 0 0 1 0 12h-3"/></svg>
@@ -206,6 +211,7 @@
   <main id="stage">
     <canvas id="base"></canvas>
     <canvas id="live"></canvas>
+    <canvas id="ui"></canvas>
     <div id="topbar"></div>
     <div id="pagebar">
       <button id="pPrev" title="Previous page"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
@@ -231,6 +237,8 @@ var baseC = document.getElementById('base');
 var liveC = document.getElementById('live');
 var baseX = baseC.getContext('2d');
 var liveX = liveC.getContext('2d');
+var uiC = document.getElementById('ui');
+var uiX = uiC.getContext('2d');
 var topbar = document.getElementById('topbar');
 var panel = document.getElementById('panel');
 var pageLabel = document.getElementById('pageLabel');
@@ -261,6 +269,8 @@ var gesture = null;
 var longPress = null;
 var panPointer = null;
 var panLast = null;
+var sel = null;
+var selGesture = null;
 var pointers = new Map();
 var renderQueued = false;
 var saveTimer = null;
@@ -284,7 +294,61 @@ function resize(){
   var h = Math.max(1, Math.round(r.height * dpr));
   if (baseC.width !== w || baseC.height !== h){ baseC.width = w; baseC.height = h; }
   if (liveC.width !== w || liveC.height !== h){ liveC.width = w; liveC.height = h; }
+  if (uiC.width !== w || uiC.height !== h){ uiC.width = w; uiC.height = h; }
   renderAll();
+}
+
+/* ---------------- transforms ---------------- */
+function mIdent(){ return [1,0,0,1,0,0]; }
+function matMul(m1, m2){
+  return [
+    m1[0]*m2[0] + m1[2]*m2[1], m1[1]*m2[0] + m1[3]*m2[1],
+    m1[0]*m2[2] + m1[2]*m2[3], m1[1]*m2[2] + m1[3]*m2[3],
+    m1[0]*m2[4] + m1[2]*m2[5] + m1[4], m1[1]*m2[4] + m1[3]*m2[5] + m1[5]
+  ];
+}
+function mTranslate(dx, dy){ return [1,0,0,1,dx,dy]; }
+function mScaleAbout(sx, sy, cx, cy){ return [sx,0,0,sy, cx*(1-sx), cy*(1-sy)]; }
+function mRotateAbout(ang, cx, cy){
+  var co = Math.cos(ang), si = Math.sin(ang);
+  return [co, si, -si, co, cx - (co*cx - si*cy), cy - (si*cx + co*cy)];
+}
+function applyM(m, x, y){ return [m[0]*x + m[2]*y + m[4], m[1]*x + m[3]*y + m[5]]; }
+function invM(m){
+  var det = m[0]*m[3] - m[1]*m[2];
+  if (!det) return mIdent();
+  var id = 1/det;
+  return [m[3]*id, -m[1]*id, -m[2]*id, m[0]*id,
+    (m[2]*m[5] - m[3]*m[4])*id, (m[1]*m[4] - m[0]*m[5])*id];
+}
+function sameM(a, b){
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  for (var i = 0; i < 6; i++) if (Math.abs(a[i] - b[i]) > 1e-6) return false;
+  return true;
+}
+
+/* world points of a stroke, before its own transform */
+function strokeLocalPoints(st){
+  if (st.t === 'shape') return shapeGeometry(st.s, st.pts[0], st.pts[st.pts.length-1], st.sides, st.flipV);
+  return st.pts || [];
+}
+
+function strokeBounds(st){
+  if (st.t === 'erase' || !st.pts) return null;
+  var pts = strokeLocalPoints(st);
+  if (!pts.length) return null;
+  var m = st.xf, pad = (st.w || 2)/2 + 3;
+  var minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
+  for (var i = 0; i < pts.length; i++){
+    var q = m ? applyM(m, pts[i][0], pts[i][1]) : pts[i];
+    if (q[0] - pad < minx) minx = q[0] - pad;
+    if (q[1] - pad < miny) miny = q[1] - pad;
+    if (q[0] + pad > maxx) maxx = q[0] + pad;
+    if (q[1] + pad > maxy) maxy = q[1] + pad;
+  }
+  if (!isFinite(minx)) return null;
+  return { x:minx, y:miny, w:Math.max(1, maxx-minx), h:Math.max(1, maxy-miny) };
 }
 
 /* ---------------- rendering ---------------- */
@@ -381,6 +445,7 @@ function drawStroke(ctx, st, v){
   if (!pts || !pts.length) return;
   ctx.save();
   ctx.setTransform(v.s, 0, 0, v.s, v.x, v.y);
+  if (st.xf) ctx.transform(st.xf[0], st.xf[1], st.xf[2], st.xf[3], st.xf[4], st.xf[5]);
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
 
@@ -461,6 +526,7 @@ function renderAll(){
   baseX.fillRect(0, 0, baseC.width, baseC.height);
   var strokes = curPage().strokes;
   for (var i = 0; i < strokes.length; i++) drawStroke(baseX, strokes[i], v);
+  renderSelection();
 }
 function requestRender(){
   if (renderQueued) return;
@@ -605,12 +671,17 @@ function segDist(px, py, ax, ay, bx, by){
 
 function strokeHits(st, p, radius){
   if (!st.pts || !st.pts.length) return false;
+  if (st.xf){ var q = applyM(invM(st.xf), p.x, p.y); p = { x:q[0], y:q[1] }; }
   var pts = st.pts;
   if (st.t === 'shape') pts = shapeGeometry(st.s, st.pts[0], st.pts[st.pts.length-1], st.sides, st.flipV);
   var tol = radius + (st.w || 2) / 2;
   if (pts.length === 1) return Math.hypot(p.x - pts[0][0], p.y - pts[0][1]) <= tol;
   for (var i = 1; i < pts.length; i++){
     if (segDist(p.x, p.y, pts[i-1][0], pts[i-1][1], pts[i][0], pts[i][1]) <= tol) return true;
+  }
+  if (st.t === 'shape' && CLOSED_SHAPES[st.s] && pts.length > 2){
+    var a = pts[pts.length-1], b = pts[0];
+    if (segDist(p.x, p.y, a[0], a[1], b[0], b[1]) <= tol) return true;
   }
   return false;
 }
@@ -624,9 +695,138 @@ function eraseStrokeAt(p){
     if (strokeHits(st, p, drawing.radius)){
       drawing.removed.push({ stroke: st, i: i });
       page.strokes.splice(i, 1);
+      if (sel === st) sel = null;
     }
   }
   if (drawing.removed.length) renderAll();
+}
+
+/* ---------------- select / transform ---------------- */
+function pointInPoly(poly, x, y){
+  var inside = false;
+  for (var i = 0, j = poly.length - 1; i < poly.length; j = i++){
+    var xi = poly[i][0], yi = poly[i][1], xj = poly[j][0], yj = poly[j][1];
+    if (((yi > y) !== (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi)) inside = !inside;
+  }
+  return inside;
+}
+
+function pickStroke(p){
+  var page = curPage();
+  var radius = 10 / Math.max(0.1, page.view.s);
+  for (var i = page.strokes.length - 1; i >= 0; i--){
+    var st = page.strokes[i];
+    if (st.t === 'erase') continue;
+    if (strokeHits(st, p, radius)) return st;
+    if (st.t === 'shape' && st.fill && CLOSED_SHAPES[st.s]){
+      var q = st.xf ? applyM(invM(st.xf), p.x, p.y) : [p.x, p.y];
+      var poly = shapeGeometry(st.s, st.pts[0], st.pts[st.pts.length-1], st.sides, st.flipV);
+      if (pointInPoly(poly, q[0], q[1])) return st;
+    }
+  }
+  return null;
+}
+
+function selScreenBox(){
+  if (!sel) return null;
+  var b = strokeBounds(sel);
+  if (!b) return null;
+  var v = curPage().view;
+  return { x: b.x*v.s + v.x, y: b.y*v.s + v.y, w: b.w*v.s, h: b.h*v.s };
+}
+
+function renderSelection(){
+  uiX.setTransform(1,0,0,1,0,0);
+  uiX.clearRect(0, 0, uiC.width, uiC.height);
+  if (!sel || S.tool !== 'select') return;
+  var b = selScreenBox();
+  if (!b) return;
+  uiX.setTransform(dpr, 0, 0, dpr, 0, 0);
+  var cx = b.x + b.w/2;
+  var rotY = Math.max(b.y - 34, 26);
+  uiX.strokeStyle = '#26165C';
+  uiX.lineWidth = 1.4;
+  uiX.setLineDash([6,4]);
+  uiX.strokeRect(b.x, b.y, b.w, b.h);
+  uiX.setLineDash([]);
+  uiX.lineWidth = 1.2;
+  uiX.beginPath(); uiX.moveTo(cx, b.y); uiX.lineTo(cx, rotY); uiX.stroke();
+  var corners = [[b.x,b.y],[b.x+b.w,b.y],[b.x+b.w,b.y+b.h],[b.x,b.y+b.h]];
+  for (var i = 0; i < 4; i++){
+    uiX.beginPath();
+    uiX.rect(corners[i][0]-7, corners[i][1]-7, 14, 14);
+    uiX.fillStyle = '#ffffff'; uiX.fill();
+    uiX.lineWidth = 2; uiX.stroke();
+  }
+  uiX.beginPath(); uiX.arc(cx, rotY, 12, 0, Math.PI*2);
+  uiX.fillStyle = '#26165C'; uiX.fill();
+  uiX.beginPath(); uiX.arc(cx, rotY, 6, -2.2, 1.7);
+  uiX.strokeStyle = '#ffffff'; uiX.lineWidth = 1.8; uiX.stroke();
+}
+
+function selectDown(e){
+  var w = toWorld(e.clientX, e.clientY);
+  var r = stage.getBoundingClientRect();
+  var sx = e.clientX - r.left, sy = e.clientY - r.top;
+  if (sel){
+    var b = selScreenBox();
+    if (b){
+      var cx = b.x + b.w/2, rotY = Math.max(b.y - 34, 26);
+      if (Math.hypot(sx - cx, sy - rotY) <= 20){ beginSelGesture('rotate', w, e); return; }
+      var corners = [[b.x,b.y],[b.x+b.w,b.y],[b.x+b.w,b.y+b.h],[b.x,b.y+b.h]];
+      for (var i = 0; i < 4; i++){
+        if (Math.hypot(sx - corners[i][0], sy - corners[i][1]) <= 20){ beginSelGesture('resize', w, e); return; }
+      }
+      if (sx >= b.x-3 && sx <= b.x+b.w+3 && sy >= b.y-3 && sy <= b.y+b.h+3){ beginSelGesture('move', w, e); return; }
+    }
+  }
+  var hit = pickStroke(w);
+  sel = hit || null;
+  renderAll();
+}
+
+function beginSelGesture(mode, w, e){
+  var b = strokeBounds(sel);
+  var c = b ? { x:b.x + b.w/2, y:b.y + b.h/2 } : { x:w.x, y:w.y };
+  selGesture = { mode:mode, pointerId:e.pointerId, pointerType:e.pointerType, stroke:sel,
+    start:w, center:c, before: sel.xf || null };
+  if (mode === 'resize') selGesture.d0 = Math.max(1, Math.hypot(w.x - c.x, w.y - c.y));
+  if (mode === 'rotate') selGesture.a0 = Math.atan2(w.y - c.y, w.x - c.x);
+}
+
+function selMove(e){
+  var g = selGesture;
+  var w = toWorld(e.clientX, e.clientY);
+  var T;
+  if (g.mode === 'move'){
+    T = mTranslate(w.x - g.start.x, w.y - g.start.y);
+  } else if (g.mode === 'resize'){
+    var d1 = Math.hypot(w.x - g.center.x, w.y - g.center.y);
+    var sc = clamp(d1 / g.d0, 0.05, 20);
+    T = mScaleAbout(sc, sc, g.center.x, g.center.y);
+  } else {
+    var a1 = Math.atan2(w.y - g.center.y, w.x - g.center.x);
+    var ang = a1 - g.a0;
+    var step = Math.PI / 12;
+    var snapped = Math.round(ang / step) * step;
+    if (Math.abs(ang - snapped) < 0.06) ang = snapped;
+    T = mRotateAbout(ang, g.center.x, g.center.y);
+  }
+  g.stroke.xf = matMul(T, g.before || mIdent());
+  requestRender();
+}
+
+function endSelGesture(){
+  var g = selGesture;
+  selGesture = null;
+  if (!g) return;
+  if (!sameM(g.before, g.stroke.xf)){
+    var p = curPage();
+    p.undo.push({ type:'xf', stroke:g.stroke, before:g.before, after:g.stroke.xf });
+    p.redo.length = 0;
+    saveNow(); updateHistory();
+  }
+  renderAll();
 }
 
 /* ---------------- long press = move the board ---------------- */
@@ -713,6 +913,16 @@ stage.addEventListener('pointerdown', function(e){
   if (e.pointerType === 'mouse' && e.button > 0) return;
   pointers.set(e.pointerId, { type:e.pointerType, x:e.clientX, y:e.clientY });
 
+  if (S.tool === 'select'){
+    if (e.pointerType === 'touch' && !fingerDraws()){ startGesture(); return; }
+    try { stage.setPointerCapture(e.pointerId); } catch(_){}
+    e.preventDefault();
+    gesture = null;
+    if (!selGesture) selectDown(e);
+    startLongPress(e);
+    return;
+  }
+
   if (e.pointerType === 'pen'){
     if (!S.stylusSeen){ S.stylusSeen = true; saveSettings(); syncTopbar(); }
     try { stage.setPointerCapture(e.pointerId); } catch(_){}
@@ -753,6 +963,11 @@ stage.addEventListener('pointermove', function(e){
   if (longPress && longPress.id === e.pointerId){
     if (Math.hypot(e.clientX - longPress.x, e.clientY - longPress.y) > LONG_PRESS_SLOP) cancelLongPress();
   }
+  if (selGesture && selGesture.pointerId === e.pointerId){
+    selMove(e);
+    e.preventDefault();
+    return;
+  }
   if (panPointer === e.pointerId){
     var pv = curPage().view;
     pv.x += e.clientX - panLast.x;
@@ -779,6 +994,7 @@ stage.addEventListener('pointermove', function(e){
 function endPointer(e){
   pointers.delete(e.pointerId);
   if (longPress && longPress.id === e.pointerId) cancelLongPress();
+  if (selGesture && selGesture.pointerId === e.pointerId){ endSelGesture(); return; }
   if (panPointer === e.pointerId){
     panPointer = null; panLast = null;
     stage.classList.remove('moving');
@@ -829,7 +1045,11 @@ function undo(){
   } else if (u.type === 'clear'){
     p.strokes = u.strokes.slice();
     p.redo.push(u);
+  } else if (u.type === 'xf'){
+    u.stroke.xf = u.before;
+    p.redo.push(u);
   }
+  if (sel && p.strokes.indexOf(sel) < 0) sel = null;
   renderAll(); saveNow(); updateHistory();
 }
 function redo(){
@@ -848,6 +1068,9 @@ function redo(){
   } else if (u.type === 'clear'){
     p.strokes = [];
     p.undo.push(u);
+  } else if (u.type === 'xf'){
+    u.stroke.xf = u.after;
+    p.undo.push(u);
   }
   renderAll(); saveNow(); updateHistory();
 }
@@ -857,16 +1080,12 @@ function contentBounds(page){
   var minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
   var list = page.strokes;
   for (var i = 0; i < list.length; i++){
-    var st = list[i];
-    if (st.t === 'erase' || !st.pts) continue;
-    var pad = (st.w || 2) / 2 + 3;
-    for (var j = 0; j < st.pts.length; j++){
-      var p = st.pts[j];
-      if (p[0] - pad < minx) minx = p[0] - pad;
-      if (p[1] - pad < miny) miny = p[1] - pad;
-      if (p[0] + pad > maxx) maxx = p[0] + pad;
-      if (p[1] + pad > maxy) maxy = p[1] + pad;
-    }
+    var b = strokeBounds(list[i]);
+    if (!b) continue;
+    if (b.x < minx) minx = b.x;
+    if (b.y < miny) miny = b.y;
+    if (b.x + b.w > maxx) maxx = b.x + b.w;
+    if (b.y + b.h > maxy) maxy = b.y + b.h;
   }
   if (!isFinite(minx)) return null;
   return { x:minx, y:miny, w:Math.max(1, maxx-minx), h:Math.max(1, maxy-miny) };
@@ -1293,7 +1512,7 @@ function loadSettings(){
     var raw = localStorage.getItem('wb-settings');
     if (!raw) return;
     var o = JSON.parse(raw);
-    if (o.tool) S.tool = o.tool;
+    if (o.tool) S.tool = (o.tool === 'select') ? 'pen' : o.tool;
     if (o.eraseMode) S.eraseMode = o.eraseMode;
     if (o.color) S.color = o.color;
     if (o.hlColor) S.hlColor = o.hlColor;
@@ -1360,7 +1579,15 @@ function syncTopbar(){
     topbar.appendChild(sep());
   }
 
-  if (S.tool !== 'eraser'){
+  if (S.tool === 'select'){
+    var done = document.createElement('button');
+    done.className = 'btn primary donebtn';
+    done.textContent = 'Done';
+    done.onclick = function(){ setTool('pen'); };
+    topbar.appendChild(done);
+  }
+
+  if (S.tool === 'pen' || S.tool === 'hl' || S.tool === 'shape'){
     var sw = document.createElement('div');
     sw.className = 'swatches';
     var cur = activeColor().toLowerCase();
@@ -1384,7 +1611,7 @@ function syncTopbar(){
     sw.appendChild(custom);
     topbar.appendChild(sw);
     topbar.appendChild(sep());
-  } else {
+  } else if (S.tool === 'eraser'){
     var seg = document.createElement('div');
     seg.className = 'seg';
     [['stroke','By stroke'],['area','By area']].forEach(function(o){
@@ -1398,6 +1625,7 @@ function syncTopbar(){
     topbar.appendChild(sep());
   }
 
+  if (S.tool !== 'select'){
   var sizes = document.createElement('div');
   sizes.className = 'sizes';
   var list = SIZES[S.tool] || SIZES.pen;
@@ -1416,11 +1644,13 @@ function syncTopbar(){
     sizes.appendChild(b);
   });
   topbar.appendChild(sizes);
+  }
 
   document.getElementById('tPen').classList.toggle('on', S.tool === 'pen');
   document.getElementById('tHl').classList.toggle('on', S.tool === 'hl');
   document.getElementById('tEr').classList.toggle('on', S.tool === 'eraser');
   document.getElementById('tShape').classList.toggle('on', S.tool === 'shape');
+  document.getElementById('tSelect').classList.toggle('on', S.tool === 'select');
   updateHistory();
   updatePageLabel();
 }
@@ -1433,13 +1663,18 @@ function updateHistory(){
   if (r) r.disabled = !p || !p.redo.length;
 }
 
-function setTool(t){ S.tool = t; saveSettings(); syncTopbar(); }
+function setTool(t){
+  if (t !== 'select') sel = null;
+  selGesture = null;
+  S.tool = t; saveSettings(); syncTopbar(); renderAll();
+}
 
 /* ---------------- wiring ---------------- */
 document.getElementById('tPen').onclick = function(){ setTool('pen'); };
 document.getElementById('tHl').onclick = function(){ setTool('hl'); };
 document.getElementById('tEr').onclick = function(){ setTool('eraser'); };
 document.getElementById('tShape').onclick = function(){ setTool('shape'); };
+document.getElementById('tSelect').onclick = function(){ setTool(S.tool === 'select' ? 'pen' : 'select'); };
 document.getElementById('bUndo').onclick = undo;
 document.getElementById('bRedo').onclick = redo;
 document.getElementById('bPages').onclick = function(){ openPanel('pages'); };
@@ -1461,6 +1696,8 @@ document.addEventListener('keydown', function(e){
   else if (k === 'h'){ setTool('hl'); }
   else if (k === 'e'){ setTool('eraser'); }
   else if (k === 's'){ setTool('shape'); }
+  else if (k === 'v'){ setTool(S.tool === 'select' ? 'pen' : 'select'); }
+  else if (k === 'escape'){ if (S.tool === 'select') setTool('pen'); }
   else if (k === 'f'){ fitToContent(); }
   else if (k === 'arrowleft'){ goPage(S.cur - 1); }
   else if (k === 'arrowright'){ goPage(S.cur + 1); }
@@ -1484,6 +1721,7 @@ loadBoard().then(function(){
 window.__wb = {
   state: function(){ return { pages:S.pages.length, cur:S.cur, strokes:curPage().strokes.length, tool:S.tool, palm:S.palm, stylusSeen:S.stylusSeen, view:curPage().view }; },
   undo: undo, redo: redo, fit: fitToContent,
+  selection: function(){ return sel ? { t:sel.t, s:sel.s || null, xf:sel.xf || null, box:selScreenBox() } : null; },
   exportData: function(){ return pageToCanvas(curPage(), 1).toDataURL('image/png'); }
 };
 })();
