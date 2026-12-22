@@ -63,6 +63,10 @@
     color:var(--ink);display:flex;align-items:center;justify-content:center;cursor:pointer;padding:0;}
   .shp.on{background:#fff;border-color:var(--navy);color:var(--navy);}
   .shp svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;}
+  .flip{width:34px;height:34px;border-radius:9px;border:1px solid var(--line);background:#fff;color:var(--ink);
+    display:flex;align-items:center;justify-content:center;cursor:pointer;padding:0;}
+  .flip.on{background:var(--navy);border-color:var(--navy);color:#fff;}
+  .flip svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;}
   .sides{display:flex;align-items:center;gap:1px;border:1px solid var(--line);border-radius:9px;background:#fff;padding:1px 3px;}
   .sides button{border:0;background:transparent;width:22px;height:26px;font-size:15px;line-height:1;color:var(--navy);cursor:pointer;}
   .sides span{font-size:12px;min-width:14px;text-align:center;font-variant-numeric:tabular-nums;}
@@ -244,6 +248,7 @@ var S = {
   shape:'rect',          // line | rect | ellipse | triangle | arrow | polygon
   sides:6,
   fill:false,
+  flipV:false,
   palm:'auto',           // auto | pen | finger
   stylusSeen:false,
   pages:[],
@@ -319,35 +324,41 @@ var SHAPES = [
   { id:'polygon',   name:'Polygon',   icon:'<svg viewBox="0 0 24 24"><path d="M12 3l7.8 4.5v9L12 21l-7.8-4.5v-9z"/></svg>' }
 ];
 var CLOSED_SHAPES = { rect:1, ellipse:1, triangle:1, polygon:1 };
+var FLIPPABLE = { triangle:1, polygon:1, arrow:1, line:1 };
 
-function shapeGeometry(s, a, b, sides){
+function shapeGeometry(s, a, b, sides, flipV){
   var x1=a[0], y1=a[1], x2=b[0], y2=b[1];
   var l=Math.min(x1,x2), t=Math.min(y1,y2), r=Math.max(x1,x2), bt=Math.max(y1,y2);
   var cx=(l+r)/2, cy=(t+bt)/2, rx=(r-l)/2, ry=(bt-t)/2;
   var pts=[], i, ang;
-  if (s === 'rect') return [[l,t],[r,t],[r,bt],[l,bt]];
-  if (s === 'triangle') return [[cx,t],[r,bt],[l,bt]];
-  if (s === 'polygon'){
+  if (s === 'rect'){
+    pts = [[l,t],[r,t],[r,bt],[l,bt]];
+  } else if (s === 'triangle'){
+    pts = [[cx,t],[r,bt],[l,bt]];
+  } else if (s === 'polygon'){
     var n = clamp(sides || 6, 3, 12);
     for (i = 0; i < n; i++){
       ang = -Math.PI/2 + i * 2 * Math.PI / n;
       pts.push([cx + rx * Math.cos(ang), cy + ry * Math.sin(ang)]);
     }
-    return pts;
-  }
-  if (s === 'ellipse'){
+  } else if (s === 'ellipse'){
     var N = 72;
     for (i = 0; i < N; i++){
       ang = i * 2 * Math.PI / N;
       pts.push([cx + rx * Math.cos(ang), cy + ry * Math.sin(ang)]);
     }
-    return pts;
+  } else {
+    pts = [[x1,y1],[x2,y2]];
   }
-  return [[x1,y1],[x2,y2]];
+  if (flipV){
+    var mid = (t + bt) / 2;
+    for (i = 0; i < pts.length; i++) pts[i] = [pts[i][0], 2*mid - pts[i][1]];
+  }
+  return pts;
 }
 
 function shapePath(ctx, st){
-  var g = shapeGeometry(st.s, st.pts[0], st.pts[st.pts.length-1], st.sides);
+  var g = shapeGeometry(st.s, st.pts[0], st.pts[st.pts.length-1], st.sides, st.flipV);
   ctx.beginPath();
   ctx.moveTo(g[0][0], g[0][1]);
   for (var i = 1; i < g.length; i++) ctx.lineTo(g[i][0], g[i][1]);
@@ -396,10 +407,10 @@ function drawStroke(ctx, st, v){
     ctx.strokeStyle = st.c;
     ctx.fillStyle = st.c;
     ctx.lineWidth = st.w;
-    shapePath(ctx, st);
+    var g = shapePath(ctx, st);
     if (st.fill && CLOSED_SHAPES[st.s]) ctx.fill();
     ctx.stroke();
-    if (st.s === 'arrow') drawArrowHead(ctx, a0, b0, st.w);
+    if (st.s === 'arrow') drawArrowHead(ctx, g[0], g[g.length-1], st.w);
     ctx.restore();
     return;
   }
@@ -490,7 +501,7 @@ function startDraw(e){
   if (S.tool === 'shape'){
     var sh = {
       t:'shape', s:S.shape, sides:S.sides, c:activeColor(),
-      w: S.widths.shape || 4, fill: !!S.fill,
+      w: S.widths.shape || 4, fill: !!S.fill, flipV: !!(S.flipV && FLIPPABLE[S.shape]),
       pts: [[w.x, w.y, 1], [w.x, w.y, 1]]
     };
     drawing = { pointerId:e.pointerId, pointerType:e.pointerType, kind:'draw', stroke:sh };
@@ -595,7 +606,7 @@ function segDist(px, py, ax, ay, bx, by){
 function strokeHits(st, p, radius){
   if (!st.pts || !st.pts.length) return false;
   var pts = st.pts;
-  if (st.t === 'shape') pts = shapeGeometry(st.s, st.pts[0], st.pts[st.pts.length-1], st.sides);
+  if (st.t === 'shape') pts = shapeGeometry(st.s, st.pts[0], st.pts[st.pts.length-1], st.sides, st.flipV);
   var tol = radius + (st.w || 2) / 2;
   if (pts.length === 1) return Math.hypot(p.x - pts[0][0], p.y - pts[0][1]) <= tol;
   for (var i = 1; i < pts.length; i++){
@@ -1272,7 +1283,7 @@ function saveSettings(){
   try {
     localStorage.setItem('wb-settings', JSON.stringify({
       tool:S.tool, eraseMode:S.eraseMode, color:S.color, hlColor:S.hlColor, widths:S.widths,
-      shape:S.shape, sides:S.sides, fill:S.fill,
+      shape:S.shape, sides:S.sides, fill:S.fill, flipV:S.flipV,
       palm:S.palm, stylusSeen:S.stylusSeen
     }));
   } catch(_){}
@@ -1290,6 +1301,7 @@ function loadSettings(){
     if (o.shape) S.shape = o.shape;
     if (typeof o.sides === 'number') S.sides = clamp(o.sides, 3, 12);
     S.fill = !!o.fill;
+    S.flipV = !!o.flipV;
     if (o.palm) S.palm = o.palm;
     S.stylusSeen = !!o.stylusSeen;
   } catch(_){}
@@ -1335,6 +1347,15 @@ function syncTopbar(){
         fseg.appendChild(b);
       });
       topbar.appendChild(fseg);
+    }
+
+    if (FLIPPABLE[S.shape]){
+      var fb = document.createElement('button');
+      fb.className = 'flip' + (S.flipV ? ' on' : '');
+      fb.title = 'Flip vertically';
+      fb.innerHTML = '<svg viewBox="0 0 24 24"><path d="M12 3v18"/><path d="M9 6.5L4 15h5z"/><path d="M15 17.5L20 9h-5z"/></svg>';
+      fb.onclick = function(){ S.flipV = !S.flipV; saveSettings(); syncTopbar(); };
+      topbar.appendChild(fb);
     }
     topbar.appendChild(sep());
   }
