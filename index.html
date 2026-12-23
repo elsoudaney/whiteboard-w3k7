@@ -1185,7 +1185,7 @@ stage.addEventListener('pointerdown', function(e){
   pointers.set(e.pointerId, { type:e.pointerType, x:e.clientX, y:e.clientY, sx:e.clientX, sy:e.clientY, t0:nowMs() });
 
   // double tap turns move mode on and off; in move mode one finger drags the board
-  if (e.pointerType !== 'pen' && (nowMs() - lastTapT) < 340 &&
+  if ((nowMs() - lastTapT) < 340 &&
       Math.hypot(e.clientX - lastTapX, e.clientY - lastTapY) < 26){
     lastTapT = 0;
     tapSuppressId = e.pointerId;
