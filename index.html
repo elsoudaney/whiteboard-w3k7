@@ -100,6 +100,7 @@
   .btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;border:1px solid var(--line);
     background:#fff;color:var(--ink);border-radius:10px;padding:10px 12px;font-size:13px;cursor:pointer;width:100%;}
   .btn.primary{background:var(--navy);border-color:var(--navy);color:#fff;}
+  .btn.tog.on{background:#EFECF8;border-color:var(--navy);color:var(--navy);}
   .btn.danger{color:#b42318;border-color:#e6c9c5;}
   .btn svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;}
   .row{display:flex;gap:8px;}
@@ -284,6 +285,7 @@ var S = {
   sides:6,
   fill:false,
   flipV:false,
+  lockRatio:true,        // resize keeps proportions unless this is off
   palm:'auto',           // auto | pen | finger
   stylusSeen:false,
   pages:[],
@@ -296,6 +298,13 @@ var gesture = null;
 var longPress = null;
 var panPointer = null;
 var panLast = null;
+var panMode = false;
+var panMoved = false;
+var lastTapT = 0, lastTapX = 0, lastTapY = 0;
+var tapSuppressId = -1;
+var panArmId = -1;
+var panTapGuard = false;
+var lastDot = null;
 var sel = null;
 var selGesture = null;
 var textTap = null;
@@ -723,6 +732,8 @@ function finishDraw(){
   page.strokes.push(st);
   page.undo.push({ type:'add', stroke: st });
   page.redo.length = 0;
+  if (st.pts.length === 1) lastDot = { page: page, st: st, t: nowMs() };
+  else lastDot = null;
   liveX.setTransform(1,0,0,1,0,0);
   liveX.clearRect(0, 0, liveC.width, liveC.height);
   drawStroke(baseX, st, screenView(page.view));
@@ -813,6 +824,8 @@ function closeTextEntry(commit){
   page.strokes.push(st);
   page.undo.push({ type:'add', stroke: st });
   page.redo.length = 0;
+  if (st.pts.length === 1) lastDot = { page: page, st: st, t: nowMs() };
+  else lastDot = null;
   saveNow(); updateHistory(); renderAll();
 }
 
@@ -842,8 +855,49 @@ function pickStroke(p){
   return null;
 }
 
-function selScreenBox(){
+/* the item's own box, before its transform */
+function strokeLocalBox(st){
+  var pts = strokeLocalPoints(st);
+  if (!pts || !pts.length) return null;
+  var pad = (st.w || 2)/2 + 3;
+  var minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
+  for (var i = 0; i < pts.length; i++){
+    var x = pts[i][0], y = pts[i][1];
+    if (x < minx) minx = x;
+    if (y < miny) miny = y;
+    if (x > maxx) maxx = x;
+    if (y > maxy) maxy = y;
+  }
+  if (!isFinite(minx)) return null;
+  return { x:minx-pad, y:miny-pad, w:Math.max(1, maxx-minx+pad*2), h:Math.max(1, maxy-miny+pad*2) };
+}
+
+/* the frame rides the item's own transform, so it tilts and skews with it */
+function selFrame(){
   if (!sel) return null;
+  var lb = strokeLocalBox(sel);
+  if (!lb) return null;
+  var m = sel.xf || mIdent();
+  var v = curPage().view;
+  function toS(x, y){ var p = applyM(m, x, y); return { x:p[0]*v.s + v.x, y:p[1]*v.s + v.y }; }
+  var c = [toS(lb.x, lb.y), toS(lb.x+lb.w, lb.y), toS(lb.x+lb.w, lb.y+lb.h), toS(lb.x, lb.y+lb.h)];
+  var mid = [];
+  for (var i = 0; i < 4; i++){
+    var a = c[i], b = c[(i+1)%4];
+    mid.push({ x:(a.x+b.x)/2, y:(a.y+b.y)/2 });
+  }
+  var center = { x:(c[0].x+c[2].x)/2, y:(c[0].y+c[2].y)/2 };
+  var ex = c[1].x - c[0].x, ey = c[1].y - c[0].y;
+  var el = Math.max(1e-6, Math.hypot(ex, ey));
+  var nx = ey/el, ny = -ex/el;
+  if ((mid[0].x - center.x)*nx + (mid[0].y - center.y)*ny < 0){ nx = -nx; ny = -ny; }
+  return { lb:lb, m:m, c:c, mid:mid, center:center,
+    rot:{ x:mid[0].x + nx*34, y:mid[0].y + ny*34 }, rotBase:mid[0] };
+}
+
+function selScreenBox(){
+  var f = selFrame();
+  if (!f) return null;
   var b = strokeBounds(sel);
   if (!b) return null;
   var v = curPage().view;
@@ -854,28 +908,39 @@ function renderSelection(){
   uiX.setTransform(1,0,0,1,0,0);
   uiX.clearRect(0, 0, uiC.width, uiC.height);
   if (!sel || S.tool !== 'select') return;
-  var b = selScreenBox();
-  if (!b) return;
+  var f = selFrame();
+  if (!f) return;
   uiX.setTransform(dpr, 0, 0, dpr, 0, 0);
-  var cx = b.x + b.w/2;
-  var rotY = Math.max(b.y - 34, 26);
   uiX.strokeStyle = '#26165C';
   uiX.lineWidth = 1.4;
   uiX.setLineDash([6,4]);
-  uiX.strokeRect(b.x, b.y, b.w, b.h);
+  uiX.beginPath();
+  uiX.moveTo(f.c[0].x, f.c[0].y);
+  for (var i = 1; i < 4; i++) uiX.lineTo(f.c[i].x, f.c[i].y);
+  uiX.closePath();
+  uiX.stroke();
   uiX.setLineDash([]);
   uiX.lineWidth = 1.2;
-  uiX.beginPath(); uiX.moveTo(cx, b.y); uiX.lineTo(cx, rotY); uiX.stroke();
-  var corners = [[b.x,b.y],[b.x+b.w,b.y],[b.x+b.w,b.y+b.h],[b.x,b.y+b.h]];
-  for (var i = 0; i < 4; i++){
+  uiX.beginPath(); uiX.moveTo(f.rotBase.x, f.rotBase.y); uiX.lineTo(f.rot.x, f.rot.y); uiX.stroke();
+  for (i = 0; i < 4; i++){
     uiX.beginPath();
-    uiX.rect(corners[i][0]-7, corners[i][1]-7, 14, 14);
+    uiX.rect(f.c[i].x-7, f.c[i].y-7, 14, 14);
     uiX.fillStyle = '#ffffff'; uiX.fill();
     uiX.lineWidth = 2; uiX.stroke();
   }
-  uiX.beginPath(); uiX.arc(cx, rotY, 12, 0, Math.PI*2);
+  for (i = 0; i < 4; i++){
+    uiX.save();
+    uiX.translate(f.mid[i].x, f.mid[i].y);
+    uiX.rotate(Math.PI/4);
+    uiX.beginPath();
+    uiX.rect(-5.5, -5.5, 11, 11);
+    uiX.fillStyle = '#ffffff'; uiX.fill();
+    uiX.lineWidth = 1.6; uiX.stroke();
+    uiX.restore();
+  }
+  uiX.beginPath(); uiX.arc(f.rot.x, f.rot.y, 12, 0, Math.PI*2);
   uiX.fillStyle = '#26165C'; uiX.fill();
-  uiX.beginPath(); uiX.arc(cx, rotY, 6, -2.2, 1.7);
+  uiX.beginPath(); uiX.arc(f.rot.x, f.rot.y, 6, -2.2, 1.7);
   uiX.strokeStyle = '#ffffff'; uiX.lineWidth = 1.8; uiX.stroke();
 }
 
@@ -883,51 +948,96 @@ function selectDown(e){
   var w = toWorld(e.clientX, e.clientY);
   var r = stage.getBoundingClientRect();
   var sx = e.clientX - r.left, sy = e.clientY - r.top;
-  if (sel){
-    var b = selScreenBox();
-    if (b){
-      var cx = b.x + b.w/2, rotY = Math.max(b.y - 34, 26);
-      if (Math.hypot(sx - cx, sy - rotY) <= 20){ beginSelGesture('rotate', w, e); return; }
-      var corners = [[b.x,b.y],[b.x+b.w,b.y],[b.x+b.w,b.y+b.h],[b.x,b.y+b.h]];
-      for (var i = 0; i < 4; i++){
-        if (Math.hypot(sx - corners[i][0], sy - corners[i][1]) <= 20){ beginSelGesture('resize', w, e); return; }
-      }
-      if (sx >= b.x-3 && sx <= b.x+b.w+3 && sy >= b.y-3 && sy <= b.y+b.h+3){ beginSelGesture('move', w, e); return; }
+  var f = sel ? selFrame() : null;
+  if (f){
+    if (Math.hypot(sx - f.rot.x, sy - f.rot.y) <= 22){ beginSelGesture('rotate', w, e, 0); return; }
+    for (var i = 0; i < 4; i++){
+      if (Math.hypot(sx - f.c[i].x, sy - f.c[i].y) <= 22){ beginSelGesture('resize', w, e, i); return; }
     }
+    for (i = 0; i < 4; i++){
+      if (Math.hypot(sx - f.mid[i].x, sy - f.mid[i].y) <= 20){ beginSelGesture('skew', w, e, i); return; }
+    }
+    var poly = [[f.c[0].x,f.c[0].y],[f.c[1].x,f.c[1].y],[f.c[2].x,f.c[2].y],[f.c[3].x,f.c[3].y]];
+    if (pointInPoly(poly, sx, sy)){ beginSelGesture('move', w, e, 0); return; }
   }
   var hit = pickStroke(w);
   sel = hit || null;
   renderAll(); syncTopbar();
 }
 
-function beginSelGesture(mode, w, e){
-  var b = strokeBounds(sel);
-  var c = b ? { x:b.x + b.w/2, y:b.y + b.h/2 } : { x:w.x, y:w.y };
-  selGesture = { mode:mode, pointerId:e.pointerId, pointerType:e.pointerType, stroke:sel,
-    start:w, center:c, before: sel.xf || null };
-  if (mode === 'resize') selGesture.d0 = Math.max(1, Math.hypot(w.x - c.x, w.y - c.y));
-  if (mode === 'rotate') selGesture.a0 = Math.atan2(w.y - c.y, w.x - c.x);
+function limScale(v){
+  var sg = v < 0 ? -1 : 1, a = Math.abs(v);
+  if (!isFinite(a) || a < 0.05) a = 0.05;
+  if (a > 20) a = 20;
+  return sg*a;
+}
+
+function beginSelGesture(mode, w, e, idx){
+  var f = selFrame();
+  var g = { mode:mode, pointerId:e.pointerId, pointerType:e.pointerType, stroke:sel,
+    start:w, before: sel.xf || null, idx: idx || 0 };
+  if (f){
+    g.lb = f.lb;
+    g.cornersLocal = [
+      { x:f.lb.x, y:f.lb.y },
+      { x:f.lb.x + f.lb.w, y:f.lb.y },
+      { x:f.lb.x + f.lb.w, y:f.lb.y + f.lb.h },
+      { x:f.lb.x, y:f.lb.y + f.lb.h }
+    ];
+    var cc = applyM(f.m, f.lb.x + f.lb.w/2, f.lb.y + f.lb.h/2);
+    g.centerWorld = { x:cc[0], y:cc[1] };
+    var sl = applyM(invM(f.m), w.x, w.y);
+    g.startLocal = { x:sl[0], y:sl[1] };
+  } else {
+    g.centerWorld = { x:w.x, y:w.y };
+    g.startLocal = { x:w.x, y:w.y };
+    g.cornersLocal = [{x:w.x,y:w.y},{x:w.x,y:w.y},{x:w.x,y:w.y},{x:w.x,y:w.y}];
+    g.lb = { x:w.x, y:w.y, w:1, h:1 };
+  }
+  if (mode === 'rotate') g.a0 = Math.atan2(w.y - g.centerWorld.y, w.x - g.centerWorld.x);
+  if (mode === 'resize'){
+    g.corner = g.cornersLocal[g.idx];
+    g.anchor = g.cornersLocal[(g.idx + 2) % 4];
+  }
+  selGesture = g;
 }
 
 function selMove(e){
   var g = selGesture;
   var w = toWorld(e.clientX, e.clientY);
-  var T;
+  var M = g.before || mIdent();
   if (g.mode === 'move'){
-    T = mTranslate(w.x - g.start.x, w.y - g.start.y);
+    g.stroke.xf = matMul(mTranslate(w.x - g.start.x, w.y - g.start.y), M);
   } else if (g.mode === 'resize'){
-    var d1 = Math.hypot(w.x - g.center.x, w.y - g.center.y);
-    var sc = clamp(d1 / g.d0, 0.05, 20);
-    T = mScaleAbout(sc, sc, g.center.x, g.center.y);
+    var p = applyM(invM(M), w.x, w.y);
+    var A = g.anchor, C = g.corner;
+    var dx0 = C.x - A.x, dy0 = C.y - A.y;
+    var sx = Math.abs(dx0) > 1e-6 ? (p[0] - A.x) / dx0 : 1;
+    var sy = Math.abs(dy0) > 1e-6 ? (p[1] - A.y) / dy0 : 1;
+    if (S.lockRatio){
+      var d2 = dx0*dx0 + dy0*dy0;
+      var s = d2 > 1e-6 ? ((p[0] - A.x)*dx0 + (p[1] - A.y)*dy0) / d2 : 1;
+      sx = sy = s;
+    }
+    g.stroke.xf = matMul(M, mScaleAbout(limScale(sx), limScale(sy), A.x, A.y));
+  } else if (g.mode === 'skew'){
+    var q = applyM(invM(M), w.x, w.y);
+    var d = { x:q[0] - g.startLocal.x, y:q[1] - g.startLocal.y };
+    var lb = g.lb;
+    var kx = d.x / Math.max(1e-6, lb.h), ky = d.y / Math.max(1e-6, lb.w), S2;
+    if (g.idx === 0)      S2 = [1, 0, -kx, 1, kx*(lb.y + lb.h), 0];
+    else if (g.idx === 2) S2 = [1, 0,  kx, 1, -kx*lb.y, 0];
+    else if (g.idx === 3) S2 = [1, -ky, 0, 1, 0, ky*(lb.x + lb.w)];
+    else                  S2 = [1,  ky, 0, 1, 0, -ky*lb.x];
+    g.stroke.xf = matMul(M, S2);
   } else {
-    var a1 = Math.atan2(w.y - g.center.y, w.x - g.center.x);
+    var a1 = Math.atan2(w.y - g.centerWorld.y, w.x - g.centerWorld.x);
     var ang = a1 - g.a0;
     var step = Math.PI / 12;
     var snapped = Math.round(ang / step) * step;
     if (Math.abs(ang - snapped) < 0.06) ang = snapped;
-    T = mRotateAbout(ang, g.center.x, g.center.y);
+    g.stroke.xf = matMul(mRotateAbout(ang, g.centerWorld.x, g.centerWorld.y), M);
   }
-  g.stroke.xf = matMul(T, g.before || mIdent());
   requestRender();
 }
 
@@ -961,7 +1071,7 @@ function endSelGesture(){
   renderAll();
 }
 
-/* ---------------- long press = move the board ---------------- */
+/* ---------------- long press selects an item ---------------- */
 var LONG_PRESS_MS = 520, LONG_PRESS_SLOP = 7;
 
 function startLongPress(e){
@@ -981,11 +1091,39 @@ function fireLongPress(id){
   if (drawing && drawing.pointerId === id) cancelDraw();
   gesture = null;
   var rec = pointers.get(id);
-  panPointer = id;
-  panLast = { x: rec ? rec.x : 0, y: rec ? rec.y : 0 };
-  stage.classList.add('moving');
+  if (!rec) return;
+  var w = toWorld(rec.x, rec.y);
+  var hit = pickStroke(w);
+  if (!hit) return;
+  setTool('select');
+  sel = hit;
   if (navigator.vibrate){ try { navigator.vibrate(12); } catch(_){} }
-  toast('Move mode');
+  renderAll(); syncTopbar();
+  toast('Selected');
+}
+
+function nowMs(){ return (window.performance && performance.now) ? performance.now() : Date.now(); }
+
+/* the first tap of a double tap may have left a dot; take it back */
+function dropLastDot(){
+  if (!lastDot) return;
+  var page = lastDot.page, st = lastDot.st, lastDotT = lastDot.t;
+  lastDot = null;
+  if (page !== curPage()) return;
+  if (nowMs() - lastDotT > 450) return;
+  var i = page.strokes.lastIndexOf(st);
+  if (i < 0 || i !== page.strokes.length - 1) return;
+  page.strokes.splice(i, 1);
+  for (var u = page.undo.length - 1; u >= 0; u--){
+    if (page.undo[u].type === 'add' && page.undo[u].stroke === st){ page.undo.splice(u, 1); break; }
+  }
+  saveNow(); updateHistory(); renderAll();
+}
+
+function setPanMode(on){
+  panMode = !!on;
+  if (panMode) stage.classList.add('moving');
+  else { stage.classList.remove('moving'); panPointer = null; panLast = null; }
 }
 
 /* ---------------- gestures ---------------- */
@@ -1044,7 +1182,30 @@ function zoomAt(mx, my, ns){
 stage.addEventListener('pointerdown', function(e){
   if (e.target && e.target.closest && e.target.closest('#topbar, #pagebar, #panel')) return;
   if (e.pointerType === 'mouse' && e.button > 0) return;
-  pointers.set(e.pointerId, { type:e.pointerType, x:e.clientX, y:e.clientY });
+  pointers.set(e.pointerId, { type:e.pointerType, x:e.clientX, y:e.clientY, sx:e.clientX, sy:e.clientY, t0:nowMs() });
+
+  // double tap turns move mode on and off; in move mode one finger drags the board
+  if (e.pointerType !== 'pen' && (nowMs() - lastTapT) < 340 &&
+      Math.hypot(e.clientX - lastTapX, e.clientY - lastTapY) < 26){
+    lastTapT = 0;
+    tapSuppressId = e.pointerId;
+    panArmId = e.pointerId;
+    panTapGuard = true;
+    dropLastDot();
+    setPanMode(!panMode);
+    toast(panMode ? 'Move mode' : 'Drawing');
+  }
+  if (panMode){
+    if (drawing) cancelDraw();
+    if (touchList().length >= 2){ panPointer = null; panLast = null; gesture = null; startGesture(); return; }
+    gesture = null;
+    panPointer = e.pointerId;
+    panLast = { x:e.clientX, y:e.clientY };
+    panMoved = false;
+    try { stage.setPointerCapture(e.pointerId); } catch(_){}
+    e.preventDefault();
+    return;
+  }
 
   if (S.tool === 'text'){
     if (e.pointerType === 'touch' && !fingerDraws()){ startGesture(); return; }
@@ -1117,6 +1278,7 @@ stage.addEventListener('pointermove', function(e){
     pv.x += e.clientX - panLast.x;
     pv.y += e.clientY - panLast.y;
     panLast.x = e.clientX; panLast.y = e.clientY;
+    panMoved = true;
     requestRender();
     e.preventDefault();
     return;
@@ -1136,7 +1298,14 @@ stage.addEventListener('pointermove', function(e){
 }, { passive:false });
 
 function endPointer(e){
+  var rec = pointers.get(e.pointerId);
   pointers.delete(e.pointerId);
+  var suppressed = (tapSuppressId === e.pointerId);
+  if (suppressed) tapSuppressId = -1;
+  if (rec && !suppressed && e.type !== 'pointercancel' && nowMs() - rec.t0 < 320 &&
+      Math.hypot(e.clientX - rec.sx, e.clientY - rec.sy) < 8){
+    lastTapT = nowMs(); lastTapX = e.clientX; lastTapY = e.clientY;
+  }
   if (textTap && textTap.id === e.pointerId){
     var moved = Math.hypot(e.clientX - textTap.x, e.clientY - textTap.y);
     textTap = null;
@@ -1146,7 +1315,20 @@ function endPointer(e){
   if (selGesture && selGesture.pointerId === e.pointerId){ endSelGesture(); return; }
   if (panPointer === e.pointerId){
     panPointer = null; panLast = null;
-    stage.classList.remove('moving');
+    var wasMove = panMoved;
+    panMoved = false;
+    if (panMode){
+      // the tap that armed it does nothing; any later tap without a drag goes back to drawing
+      if (panTapGuard){
+        panTapGuard = false;
+      } else if (!wasMove && e.type !== 'pointercancel'){
+        lastTapT = 0;
+        setPanMode(false);
+        toast('Drawing');
+      }
+    } else {
+      stage.classList.remove('moving');
+    }
     saveNow();
     return;
   }
@@ -1651,7 +1833,7 @@ function saveSettings(){
   try {
     localStorage.setItem('wb-settings', JSON.stringify({
       tool:S.tool, eraseMode:S.eraseMode, color:S.color, hlColor:S.hlColor, widths:S.widths,
-      shape:S.shape, sides:S.sides, fill:S.fill, flipV:S.flipV, grid:S.grid,
+      shape:S.shape, sides:S.sides, fill:S.fill, flipV:S.flipV, grid:S.grid, lockRatio:S.lockRatio,
       palm:S.palm, stylusSeen:S.stylusSeen
     }));
   } catch(_){}
@@ -1671,6 +1853,7 @@ function loadSettings(){
     S.fill = !!o.fill;
     S.flipV = !!o.flipV;
     S.grid = !!o.grid;
+    S.lockRatio = o.lockRatio !== false;
     if (o.palm) S.palm = o.palm;
     S.stylusSeen = !!o.stylusSeen;
   } catch(_){}
@@ -1731,6 +1914,12 @@ function syncTopbar(){
 
   if (S.tool === 'select'){
     if (sel){
+      var ratio = document.createElement('button');
+      ratio.className = 'btn donebtn tog' + (S.lockRatio ? ' on' : '');
+      ratio.textContent = S.lockRatio ? 'Ratio: locked' : 'Ratio: free';
+      ratio.title = 'Resizing keeps the proportions, or changes them freely';
+      ratio.onclick = function(){ S.lockRatio = !S.lockRatio; saveSettings(); syncTopbar(); };
+      topbar.appendChild(ratio);
       var dup = document.createElement('button');
       dup.className = 'btn donebtn';
       dup.textContent = 'Duplicate';
@@ -1826,6 +2015,7 @@ function setTool(t){
   if (t !== 'text') closeTextEntry(true);
   if (t !== 'select') sel = null;
   selGesture = null;
+  if (panMode) setPanMode(false);
   S.tool = t; saveSettings(); syncTopbar(); renderAll();
 }
 
@@ -1867,7 +2057,7 @@ document.addEventListener('keydown', function(e){
   else if (k === 'v'){ setTool(S.tool === 'select' ? 'pen' : 'select'); }
   else if (k === 't'){ setTool(S.tool === 'text' ? 'pen' : 'text'); }
   else if (k === 'g'){ S.grid = !S.grid; saveSettings(); renderAll(); syncTopbar(); }
-  else if (k === 'escape'){ if (S.tool === 'select') setTool('pen'); }
+  else if (k === 'escape'){ if (panMode) setPanMode(false); else if (S.tool === 'select') setTool('pen'); }
   else if (k === 'f'){ fitToContent(); }
   else if (k === 'arrowleft'){ goPage(S.cur - 1); }
   else if (k === 'arrowright'){ goPage(S.cur + 1); }
@@ -1892,6 +2082,17 @@ window.__wb = {
   state: function(){ return { pages:S.pages.length, cur:S.cur, strokes:curPage().strokes.length, tool:S.tool, palm:S.palm, stylusSeen:S.stylusSeen, view:curPage().view }; },
   undo: undo, redo: redo, fit: fitToContent,
   selection: function(){ return sel ? { t:sel.t, s:sel.s || null, xf:sel.xf || null, text:sel.text || null, box:selScreenBox() } : null; },
+  frame: function(){ var f = selFrame(); return f ? { c:f.c, mid:f.mid, rot:f.rot, center:f.center, lb:f.lb } : null; },
+  pan: function(){ return panMode; },
+  setPan: function(v){ setPanMode(!!v); return panMode; },
+  lockRatio: function(v){ if (typeof v === 'boolean'){ S.lockRatio = v; saveSettings(); syncTopbar(); } return S.lockRatio; },
+  pick: function(x, y){ return !!pickStroke({ x:x, y:y }); },
+  selectAt: function(x, y){ sel = pickStroke({ x:x, y:y }); renderAll(); syncTopbar(); return !!sel; },
+  gesture: function(mode, x, y, idx){ beginSelGesture(mode, { x:x, y:y }, { pointerId:1, pointerType:'mouse' }, idx || 0); return true; },
+  moveTo: function(x, y){ if (!selGesture) return false; selMove({ clientX:x, clientY:y }); return true; },
+  endGesture: function(){ endSelGesture(); return true; },
+  g: function(){ return selGesture ? { mode:selGesture.mode, idx:selGesture.idx, corner:selGesture.corner, anchor:selGesture.anchor, start:selGesture.start, startLocal:selGesture.startLocal, lb:selGesture.lb } : null; },
+  world: function(x, y){ var w = toWorld(x, y); return { x:w.x, y:w.y }; },
   addText: function(x, y, txt){ textPos = { x:x, y:y }; teInput.value = txt; te.classList.add('open'); closeTextEntry(true); return curPage().strokes.length; },
   grid: function(){ return !!S.grid; },
   exportData: function(){ return pageToCanvas(curPage(), 1).toDataURL('image/png'); }
